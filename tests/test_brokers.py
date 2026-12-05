@@ -270,6 +270,109 @@ class TestReceive:
         assert [m.task_id for m in messages] == [result.id]
 
 
+def pending_entry(backend, message):
+    stream_key, message_id = message.handle
+    (entry,) = backend.get_client().xpending_range(
+        stream_key, backend.consumer_group, message_id, message_id, count=1
+    )
+    return entry
+
+
+class TestReceiveExclude:
+    """The messages ``run_redis_tasks --threads`` has in its executors."""
+
+    def test_an_excluded_message_is_not_served_again(self, redis_backend, clean_redis):
+        from tests.tasks import simple_task
+
+        simple_task.enqueue(1, 2)
+        broker = redis_backend.broker
+        (running,) = broker.receive(worker_id=WORKER)
+
+        assert broker.receive(worker_id=WORKER, exclude=[running.handle]) == []
+        # Not acknowledged either: it is still the executor's to finish.
+        assert pending(redis_backend, stream_key_for(redis_backend)) == 1
+
+    def test_an_excluded_message_is_left_untouched(self, redis_backend, clean_redis):
+        """Its idle time keeps growing, so a hung task still looks stale."""
+        from tests.tasks import simple_task
+
+        simple_task.enqueue(1, 2)
+        broker = redis_backend.broker
+        (running,) = broker.receive(worker_id=WORKER)
+        time.sleep(0.2)
+
+        broker.receive(worker_id=WORKER, exclude=[running.handle])
+
+        entry = pending_entry(redis_backend, running)
+        assert entry["time_since_delivered"] >= 200
+        assert entry["times_delivered"] == 1
+
+    def test_other_messages_are_served_next_to_an_excluded_one(
+        self, redis_backend, clean_redis
+    ):
+        from tests.tasks import simple_task
+
+        first = simple_task.enqueue(1, 2)
+        second = simple_task.enqueue(3, 4)
+        broker = redis_backend.broker
+        (running,) = broker.receive(worker_id=WORKER)
+        assert running.task_id == first.id
+
+        (message,) = broker.receive(
+            worker_id=WORKER, max_messages=2, exclude=[running.handle]
+        )
+
+        assert message.task_id == second.id
+
+    def test_an_own_pending_message_is_served_with_its_idle_time_reset(
+        self, redis_backend, clean_redis
+    ):
+        """A message a sweep claimed must not look stale once it runs here."""
+        from tests.tasks import simple_task
+
+        first = simple_task.enqueue(1, 2)
+        second = simple_task.enqueue(3, 4)
+        broker = redis_backend.broker
+        running, waiting = broker.receive(worker_id=WORKER, max_messages=2)
+        assert (running.task_id, waiting.task_id) == (first.id, second.id)
+        time.sleep(0.2)
+
+        (message,) = broker.receive(worker_id=WORKER, exclude=[running.handle])
+
+        assert message.handle == waiting.handle
+        assert message.raw["task_id"] == second.id
+        assert pending_entry(redis_backend, waiting)["time_since_delivered"] < 200
+        assert pending_entry(redis_backend, running)["time_since_delivered"] >= 200
+
+    def test_an_own_pending_entry_deleted_from_the_stream_is_acknowledged(
+        self, redis_backend, clean_redis
+    ):
+        from tests.tasks import simple_task
+
+        simple_task.enqueue(1, 2)
+        simple_task.enqueue(3, 4)
+        broker = redis_backend.broker
+        stream_key = stream_key_for(redis_backend)
+        running, gone = broker.receive(worker_id=WORKER, max_messages=2)
+        redis_backend.get_client().xdel(stream_key, gone.handle[1])
+
+        assert broker.receive(worker_id=WORKER, exclude=[running.handle]) == []
+
+        assert pending(redis_backend, stream_key) == 1
+
+    def test_streams_without_a_group_yet_are_skipped(self, redis_backend, clean_redis):
+        from tests.tasks import simple_task
+
+        result = simple_task.enqueue(1, 2)
+        broker = redis_backend.broker
+
+        (message,) = broker.receive(
+            worker_id=WORKER, exclude=[(stream_key_for(redis_backend), "0-1")]
+        )
+
+        assert message.task_id == result.id
+
+
 @pytest.mark.django_db
 class TestClaimStaleMessages:
     def test_reclaimed_message_is_received_by_the_claiming_consumer(
@@ -285,6 +388,24 @@ class TestClaimStaleMessages:
 
         assert claimed == 1
         assert [m.task_id for m in broker.receive(worker_id=WORKER)] == [result.id]
+
+    def test_an_excluded_message_is_not_reclaimed(self, redis_backend, clean_redis):
+        """A --threads worker's sweep passes over the tasks it is running."""
+        from tests.tasks import simple_task
+
+        result = simple_task.enqueue(1, 2)
+        broker = redis_backend.broker
+        (running,) = broker.receive(worker_id=WORKER)
+        redis_backend.claim_task(result.id, WORKER)
+
+        claimed = broker.claim_stale_messages(
+            WORKER, claim_timeout=0, exclude=[running.handle]
+        )
+
+        assert claimed == 0
+        assert executor.get_task_by_id(result.id)["status"] == (
+            TaskResultStatus.RUNNING
+        )
 
     def test_fresh_message_is_not_reclaimed(self, redis_backend, clean_redis):
         from tests.tasks import simple_task

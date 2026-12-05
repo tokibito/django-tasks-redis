@@ -16,8 +16,10 @@ clamped to 0–255, the range the operating system actually reports.
 """
 
 import argparse
+import functools
 import logging
 import sys
+import threading
 from contextlib import ExitStack
 from time import monotonic
 
@@ -29,9 +31,19 @@ from django.utils.translation import gettext as _
 from django_tasks_redis.backends import task_log_fields
 from django_tasks_redis.shutdown import GracefulShutdown, signal_name
 from django_tasks_redis.supervisor import worker_log_fields
+from django_tasks_redis.threads import ExecutorThreads
 from django_tasks_redis.utils import generate_worker_id
 
 logger = logging.getLogger("django_tasks_redis")
+
+#: How long the main thread waits for an executor thread to report back
+#: before looking at the shutdown flag and the streams again. A result wakes
+#: it at once; this only bounds the wait.
+COLLECT_WAIT = 1.0
+
+#: What an executor thread reports for a broker message it could not even
+#: start the task of. The message stays pending, as it does inline.
+MESSAGE_FAILED = "failed"
 
 
 def _exit_code_argument(value):
@@ -110,6 +122,17 @@ class Command(BaseCommand):
             ),
         )
         parser.add_argument(
+            "--threads",
+            type=int,
+            default=1,
+            metavar="M",
+            help=_(
+                "Run tasks in this many threads inside the worker. The task "
+                "code must be thread-safe. The worker is still one consumer "
+                "reading the streams (default: 1)"
+            ),
+        )
+        parser.add_argument(
             "--shutdown-timeout",
             type=float,
             default=0.0,
@@ -161,9 +184,12 @@ class Command(BaseCommand):
         empty_exit_code = options["empty_exit_code"]
         failed_exit_code = options["failed_exit_code"]
         workers = options["workers"]
+        threads = options["threads"]
 
         if workers < 1:
             raise CommandError("--workers must be at least 1")
+        if threads < 1:
+            raise CommandError("--threads must be at least 1")
 
         backend = task_backends[backend_name]
 
@@ -180,7 +206,9 @@ class Command(BaseCommand):
         # Counted here rather than returned from the loop because a task can
         # fail at several depths (the run itself, the broker message that
         # named it) and every one of them feeds the Worker finished record.
+        # With --threads it is counted from several threads, hence the lock.
         self.tasks_failed = 0
+        self._failures_lock = threading.Lock()
 
         logger.info(
             "Worker started: id=%s backend=%s",
@@ -191,6 +219,7 @@ class Command(BaseCommand):
                 "backend_alias": backend_name,
                 "queue_name": queue_name,
                 "continuous": continuous,
+                "threads": threads,
                 **worker_log_fields(),
             },
         )
@@ -208,6 +237,8 @@ class Command(BaseCommand):
             self.stdout.write(f"  Queue: {queue_name}")
         self.stdout.write(f"  Backend: {backend_name}")
         self.stdout.write(f"  Continuous: {continuous}")
+        if threads > 1:
+            self.stdout.write(f"  Threads: {threads}")
         if graceful:
             timeout_label = (
                 f"{shutdown_timeout}s" if shutdown_timeout > 0 else "unlimited"
@@ -230,7 +261,7 @@ class Command(BaseCommand):
             # the broker is still open, then the broker is closed.
             stack.callback(broker.close)
             stack.callback(self._remove_consumer, broker, worker_id)
-            tasks_processed = self._process_tasks(
+            loop_options = dict(
                 shutdown=shutdown,
                 backend=backend,
                 broker=broker,
@@ -242,6 +273,17 @@ class Command(BaseCommand):
                 max_tasks=max_tasks,
                 claim_interval=claim_interval,
             )
+            if threads > 1:
+                executors = ExecutorThreads(threads, worker_id).start()
+                # Registered last, so it runs first: the tasks in the threads
+                # finish and acknowledge their messages before the consumer
+                # is removed and the broker closed.
+                stack.callback(executors.stop)
+                tasks_processed = self._process_tasks_in_threads(
+                    executors=executors, **loop_options
+                )
+            else:
+                tasks_processed = self._process_tasks(**loop_options)
 
         if shutdown.is_set():
             self.stdout.write(
@@ -436,7 +478,7 @@ class Command(BaseCommand):
                     # The task is not part of `tasks_processed`: the broker
                     # message is nacked and handed out again. Count it as a
                     # failure for the Worker finished record either way.
-                    self.tasks_failed += 1
+                    self._count_failure()
                     if not continuous or shutdown.wait(interval):
                         return tasks_processed
                     continue
@@ -446,7 +488,7 @@ class Command(BaseCommand):
 
                 tasks_processed += 1
                 if result.status != TaskResultStatus.SUCCESSFUL:
-                    self.tasks_failed += 1
+                    self._count_failure()
                 if max_tasks > 0 and tasks_processed >= max_tasks:
                     self.stdout.write(
                         self.style.WARNING(
@@ -456,6 +498,230 @@ class Command(BaseCommand):
                     return tasks_processed
 
         return tasks_processed
+
+    def _process_tasks_in_threads(
+        self,
+        executors,
+        shutdown,
+        backend,
+        broker,
+        queue_name,
+        worker_id,
+        continuous,
+        interval,
+        wait_seconds,
+        max_tasks,
+        claim_interval,
+    ):
+        """
+        The worker loop of ``--threads``: receive here, run in the executors.
+
+        This thread is still the only one reading the streams, as the
+        process's one consumer, and the one sweeping for stale messages. It
+        asks for no more messages than there are idle executors and hands
+        each to one of them. The messages the executors hold are kept out of
+        the next receive, since they are pending for this same consumer;
+        they leave that set when the executor reports back, after it has
+        acknowledged the message or left it pending.
+
+        ``--max-tasks`` counts the tasks handed out, so no more than that
+        many are ever started; a message whose task turns out not to need
+        running gives its place back.
+        """
+        tasks_processed = 0
+        #: Handle -> message, for the messages the executors hold.
+        in_flight = {}
+        failed_messages = 0
+        #: A BaseException task code raised in an executor, to end the
+        #: worker with once the other executors are done.
+        stop_with = None
+        exhausted = False
+        # No sweep on the first pass: the interval has to elapse first.
+        next_claim = monotonic() + claim_interval
+
+        def collect(timeout=None):
+            """Add up what the executors have finished since last time."""
+            nonlocal tasks_processed, failed_messages, stop_with
+            for outcome in executors.collect(timeout=timeout):
+                if outcome is None:
+                    # The pool's last resort caught what the job did not;
+                    # _run_message_in_thread() makes that unreachable.
+                    continue
+                handle, result = outcome
+                if isinstance(result, BaseException):
+                    # Left in in_flight: the message must stay pending,
+                    # neither served again nor acknowledged as RUNNING.
+                    if stop_with is None:
+                        stop_with = result
+                    continue
+                in_flight.pop(handle, None)
+                if result == MESSAGE_FAILED:
+                    failed_messages += 1
+                elif result is not None:
+                    tasks_processed += 1
+
+        while not shutdown.is_set():
+            collect()
+
+            if stop_with is not None:
+                break
+
+            if failed_messages:
+                # As inline: a run once stops at a message that could not be
+                # run, and a continuous worker pauses before the message,
+                # still pending, is served again.
+                failed_messages = 0
+                if not continuous or shutdown.wait(interval):
+                    break
+
+            if max_tasks > 0 and tasks_processed >= max_tasks:
+                break
+
+            if monotonic() >= next_claim:
+                next_claim = monotonic() + claim_interval
+                self._claim_stale_messages(broker, worker_id, exclude=in_flight.keys())
+
+            limit = executors.idle_count()
+            if max_tasks > 0:
+                limit = min(limit, max_tasks - tasks_processed - len(in_flight))
+            if limit <= 0:
+                # Every executor is busy, or the tasks out make up the cap:
+                # wait for one to come back rather than for the interval.
+                collect(timeout=COLLECT_WAIT)
+                continue
+
+            # With tasks out, a blocking read is kept short, so that one
+            # coming back frees its executor for the next message soon.
+            wait = min(wait_seconds, COLLECT_WAIT) if in_flight else wait_seconds
+            try:
+                messages = broker.receive(
+                    queue_name=queue_name,
+                    max_messages=limit,
+                    wait_seconds=wait,
+                    worker_id=worker_id,
+                    exclude=in_flight.keys(),
+                )
+            except Exception:
+                logger.exception(
+                    "Worker %s failed to receive a task",
+                    worker_id,
+                    extra={
+                        "worker_id": worker_id,
+                        "backend_alias": backend.alias,
+                        "queue_name": queue_name,
+                        **worker_log_fields(),
+                    },
+                )
+                self.stderr.write(
+                    self.style.ERROR("Failed to receive a task, see the logs")
+                )
+                if not continuous or shutdown.wait(interval):
+                    break
+                continue
+
+            if not messages:
+                if in_flight:
+                    # The queue is empty for now, but the tasks out may
+                    # still leave a message pending to run again; a run
+                    # once only stops when they are all back.
+                    if not wait:
+                        # Not a timeout of 0, which would not wait at all
+                        # and poll the streams in a tight loop.
+                        collect(timeout=min(interval, COLLECT_WAIT) or COLLECT_WAIT)
+                    continue
+                if not continuous:
+                    exhausted = True
+                    break
+                if not wait_seconds and shutdown.wait(interval):
+                    break
+                continue
+
+            for message in messages:
+                # receive() was capped by the idle executors, so one is free
+                # for each message.
+                index = executors.acquire()
+                in_flight[message.handle] = message
+                executors.submit(
+                    index,
+                    functools.partial(
+                        self._run_message_in_thread,
+                        backend,
+                        broker,
+                        message,
+                        executors.worker_ids[index],
+                    ),
+                )
+
+        while executors.busy:
+            # The tasks already handed out finish first. A shutdown that runs
+            # past --shutdown-timeout ends the process from the
+            # GracefulShutdown timer, as it does for a task run inline.
+            collect(timeout=COLLECT_WAIT)
+
+        if stop_with is not None:
+            # Out through the ExitStack, which keeps this consumer in the
+            # group because it still holds the message.
+            raise stop_with
+
+        # Reported once the executors are done, so the output reads in order.
+        if exhausted:
+            self.stdout.write("No tasks available, exiting")
+        elif max_tasks > 0 and tasks_processed >= max_tasks:
+            self.stdout.write(
+                self.style.WARNING(f"Reached max tasks limit ({max_tasks}), stopping")
+            )
+
+        return tasks_processed
+
+    def _run_message_in_thread(self, backend, broker, message, worker_id):
+        """
+        Run one broker message in an executor thread.
+
+        Returns:
+            ``(handle, outcome)`` for the main thread's ``collect()``: the
+            TaskResult, None when the task did not need running here, or
+            :data:`MESSAGE_FAILED` when it could not be run at all, or the
+            BaseException (SystemExit) that should end the worker.
+        """
+        try:
+            result = self._run_broker_message(backend, broker, message, worker_id)
+        except Exception:
+            logger.exception(
+                "Worker %s failed to process a task",
+                worker_id,
+                extra=task_log_fields(
+                    message.raw, worker_id, backend_alias=backend.alias
+                ),
+            )
+            self.stderr.write(
+                self.style.ERROR("Failed to process a task, see the logs")
+            )
+            self._count_failure()
+            return message.handle, MESSAGE_FAILED
+        except BaseException as exc:
+            # SystemExit raised by task code gets past run_task(), which
+            # leaves the task RUNNING. Inline it ends the worker, and the
+            # message, still pending, is reclaimed by another worker's sweep
+            # and the task handed back as READY. The main thread does the
+            # same once the other executors are done; serving the message
+            # again here would only acknowledge it as RUNNING and lose it.
+            logger.exception(
+                "Worker %s is stopping: a task raised %s",
+                worker_id,
+                type(exc).__name__,
+                extra=task_log_fields(
+                    message.raw, worker_id, backend_alias=backend.alias
+                ),
+            )
+            return message.handle, exc
+
+        if result is not None and result.status != TaskResultStatus.SUCCESSFUL:
+            self._count_failure()
+        return message.handle, result
+
+    def _count_failure(self):
+        with self._failures_lock:
+            self.tasks_failed += 1
 
     def _run_broker_message(self, backend, broker, message, worker_id):
         """
@@ -503,10 +769,10 @@ class Command(BaseCommand):
             # Housekeeping only: the sweep removes it later either way.
             logger.exception("Worker %s failed to remove its consumer", worker_id)
 
-    def _claim_stale_messages(self, broker, worker_id):
+    def _claim_stale_messages(self, broker, worker_id, exclude=None):
         """Take over the messages of workers that died, for this consumer."""
         try:
-            claimed = broker.claim_stale_messages(worker_id)
+            claimed = broker.claim_stale_messages(worker_id, exclude=exclude)
         except Exception:
             logger.exception("Worker %s failed to claim stale tasks", worker_id)
             return

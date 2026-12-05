@@ -15,7 +15,7 @@ A Redis/Valkey-backed task queue backend for Django 6.0's built-in task framewor
 - Delayed task execution with scheduled times
 - Priority-based task processing
 - Graceful shutdown: workers finish the running task before exiting on `SIGTERM`
-- Parallel workers: `--workers N` keeps N worker processes running from one command
+- Parallel workers: `--workers N` keeps N worker processes running from one command, `--threads M` runs M tasks at once inside a worker
 - Crash recovery with automatic task reclaim
 - Django Admin integration for task monitoring and management
 - HTTP endpoints for external triggers (webhooks, Cloud Scheduler, etc.)
@@ -230,6 +230,8 @@ Options:
   --max-tasks N             Maximum tasks to process (0=unlimited)
   --claim-interval SECS     Stale task claim interval (default: 60)
   --workers N               Worker processes to run from one command (default: 1)
+  --threads M               Threads running tasks inside the worker (default: 1);
+                            the task code must be thread-safe
   --shutdown-timeout SECS   Maximum wait for the running task after SIGTERM/SIGINT
                             before forcing exit (0=wait indefinitely, default: 0)
   --no-graceful-shutdown    Do not install SIGTERM/SIGINT handlers
@@ -240,7 +242,8 @@ Options:
 
 A worker handles one task at a time. Run several processes to process more,
 each gets its own consumer in the group; `--workers N` runs them from one
-command. See [Running several workers](#running-several-workers).
+command, and `--threads M` runs M tasks at once inside one worker. See
+[Running several workers](#running-several-workers).
 
 In `--continuous` mode the worker waits on the streams for up to
 `REDIS_BLOCK_TIMEOUT` instead of polling, so `--interval` only applies when
@@ -532,7 +535,7 @@ Every task record carries:
 | `queue_name` | Queue the task was enqueued on |
 | `priority` | Priority it was enqueued with |
 | `backend_alias` | Key in the `TASKS` setting |
-| `worker_id` | `hostname-xxxxxxxx` of the worker that ran it |
+| `worker_id` | `hostname-xxxxxxxx` of the worker that ran it, with `-t1` to `-tM` appended under `--threads` |
 | `pid` | Process id of the process that logged it |
 | `worker_index` | The worker's index; absent when it has none (see Running several workers) |
 
@@ -541,8 +544,9 @@ wall time of the function call measured with `time.monotonic()` so it stays
 accurate when a recovery sweep rewrites the stored timestamps. Failures also
 add `error_class`. The worker's own start and finish records, and the record
 for a read from the broker that failed, carry `worker_id`, `backend_alias`,
-`queue_name` and the two worker fields above, and — on finish —
-`tasks_processed`, `tasks_failed` and `exit_code`.
+`queue_name` and the two worker fields above, and — on start — `continuous`
+and `threads`, and — on finish — `tasks_processed`, `tasks_failed` and
+`exit_code`.
 
 | Message | Level | When |
 |---------|-------|------|
@@ -553,6 +557,7 @@ for a read from the broker that failed, carry `worker_id`, `backend_alias`,
 | `Task failed` | ERROR | The task raised |
 | `Task could not be started` | ERROR | The task function could not be imported |
 | `Worker %s failed to process a task` | ERROR | The worker could not run the task the message named |
+| `Worker %s is stopping: a task raised %s` | ERROR | Under `--threads`, task code raised `SystemExit`; the worker exits once the other threads are done |
 | `Task abandoned` | ERROR | The queue gave up on the task (`mark_task_failed`) |
 | `Worker finished` | INFO | The loop has ended, with the counts and exit code |
 
@@ -716,16 +721,19 @@ not see those tasks, they show up in the failed count and in the
 `run_redis_tasks` is one process running one task at a time. To run more
 tasks at once, run more of them: the consumer group hands a message to one
 consumer, and a task is claimed with one atomic step, so workers on one host
-or on many never run the same task. There are two tiers, and they combine.
+or on many never run the same task. There are three tiers, and they combine.
 
-**Prefer processes.** A process asks nothing of the task code and contains
-whatever goes wrong in a task, whether a process manager or `--workers`
-keeps them running.
+**Prefer processes.** Unless memory is the constraint, run more processes,
+whether a process manager or `--workers` keeps them running: a process asks
+nothing of the task code and contains whatever goes wrong in a task. Reach
+for `--threads` only when the memory of N processes is what you cannot
+afford and the tasks are I/O-bound and thread-safe.
 
 | | Unit of parallelism | Reach for it when |
 |---|---|---|
 | A process manager | Processes, kept running by systemd template units, Kubernetes replicas, supervisord `numprocs` | You have one. It restarts, logs and health-checks the workers, and the command's default (one process, with the same signals and exit codes as before) is what it expects |
 | `--workers N` | Processes, kept running by the command itself | One host without a process manager, or one unit or container that should hold N workers: a small supervisor inside the command keeps N worker processes running |
+| `--threads M` | Threads inside one worker process | Memory is tight and the tasks are I/O-bound and written thread-safe: M tasks in progress for the footprint of one process, with one consumer reading the streams |
 
 ### --workers N
 
@@ -810,11 +818,59 @@ Shutdown complete: every worker exited.
   reclaimed after `REDIS_CLAIM_TIMEOUT`, by the stale-message sweep of the
   other workers' `--claim-interval`.
 
+### --threads M
+
+```bash
+python manage.py run_redis_tasks --continuous --threads 8
+```
+
+The worker stays one process with one consumer in the group. Its main
+thread is still the one that reads the streams, sweeps for stale messages
+and handles the signals; what changes is that a message it received is
+handed to one of M executor threads instead of being run inline, so M tasks
+are in progress at once. A read asks for no more messages than there are
+idle threads, so nothing waits in the worker behind a busy thread.
+
+- **Thread safety is on you.** The M tasks share one interpreter, one set of
+  module globals and whatever your task code caches. A task that is not
+  thread-safe, that calls `os._exit()`, or that crashes the interpreter takes
+  the other M-1 with it. `--workers` asks nothing of the task code; this
+  option does, and that is the trade it makes explicit.
+- **I/O-bound only.** The GIL serialises Python bytecode across the threads,
+  so CPU-bound tasks gain nothing from M; HTTP calls, database-heavy tasks
+  and anything that waits do. For CPU-bound work use `--workers`.
+- **Memory, and connections.** Threads share the process, so M tasks cost
+  roughly one worker's footprint rather than M. The Redis client is shared,
+  but its connection pool opens a connection for each thread that is using
+  it at the same moment, so count up to M+1 Redis connections per worker
+  against `maxclients`. A task that uses the ORM has a database connection
+  of its own in each thread; every executor calls `close_old_connections()`
+  after every task, the way a request does, so `CONN_MAX_AGE` applies.
+- **Worker ids.** Each thread records its own id on the tasks it runs,
+  `<worker id>-t1` to `<worker id>-tM`, so `worker_ids_json` and the log
+  fields say which thread ran what. The consumer name stays the worker id:
+  one consumer per process, whatever M.
+- **Messages in the threads.** They are pending for the worker's consumer
+  while they run, and the worker's next reads leave them alone: they are
+  neither served again nor touched, and the worker's own stale-message
+  sweep passes over them, so `REDIS_CLAIM_TIMEOUT` means for them what it
+  means for a worker running one task at a time. If the process
+  dies, all M of them wait for that timeout before another worker's sweep
+  takes them over, where a single-task worker parks one.
+- **Shutdown and `--max-tasks`** work as with one thread: on `SIGTERM` no
+  more tasks are handed out and the ones in the threads finish, within
+  `--shutdown-timeout` if set; `--max-tasks` counts the tasks handed out, so
+  no more than that many are ever started. A `SystemExit` raised by task
+  code ends the worker once the other threads are done, as it ends a worker
+  running inline, and its message stays pending for the sweep.
+- **Combining.** `--workers N --threads M` is N processes with M threads
+  each: N consumers, N×M tasks in progress, process isolation between the N.
+
 ### Trade-offs
 
 Processes are the simple, robust unit of parallelism, and they are not
 free. What `--workers N` buys and what it costs, so you can pick N with
-your eyes open:
+your eyes open, and where `--threads M` stands against it:
 
 - **Isolation.** Every worker is a process of its own. A task that crashes
   the interpreter, leaks until the OOM killer steps in, or blocks forever
@@ -857,6 +913,12 @@ your eyes open:
   unit or one container running `--workers N`, is a reasonable middle: the
   manager handles the machine-level concerns and the supervisor the
   fan-out.
+- **Threads instead.** [`--threads M`](#--threads-m) trades the isolation
+  and the CPU scaling above for memory: M tasks in progress for one
+  process's footprint, as long as the tasks are I/O-bound and thread-safe.
+  One bad task can take the whole worker down, and a worker that dies parks
+  M messages until `REDIS_CLAIM_TIMEOUT` rather than one. When memory is not
+  the constraint, prefer processes.
 
 ## Running from a job scheduler
 

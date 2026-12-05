@@ -95,3 +95,50 @@ def shutdown_aware_task(iterations=10):
             break
         completed += 1
     return completed
+
+
+#: Set by a test to a threading.Barrier; barrier_task() waits on it, so the
+#: tasks only finish if as many of them are running at the same time.
+barrier = None
+
+
+@task
+def barrier_task():
+    """Task that waits for the other parties of ``barrier`` before returning."""
+    from tests import tasks
+
+    tasks.barrier.wait()
+    return "met"
+
+
+@task
+def exit_task():
+    """Task that raises SystemExit, which gets past run_task() to the worker."""
+    raise SystemExit(3)
+
+
+@task
+def report_own_message_task(seconds=0.5):
+    """
+    Task that waits, then reports the pending entries of the default stream.
+
+    Run under --threads, the worker polls the streams while it waits, so
+    what it reports is whether those polls left the task's message alone.
+    """
+    import time
+
+    from django.tasks import task_backends
+
+    from django_tasks_redis.utils import get_priority_stream_key
+
+    time.sleep(seconds)
+    backend = task_backends["default"]
+    stream_key = get_priority_stream_key(
+        backend.key_prefix, backend.alias, "default", "normal"
+    )
+    return [
+        entry["times_delivered"]
+        for entry in backend.get_client().xpending_range(
+            stream_key, backend.consumer_group, "-", "+", count=10
+        )
+    ]
