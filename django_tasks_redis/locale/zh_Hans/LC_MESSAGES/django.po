@@ -183,6 +183,15 @@ msgstr ""
 "continuous 时，退出的工作进程会被替换；未指定时，所有工作进程退出后命令即退出"
 "（默认：1）"
 
+#: management/commands/run_redis_tasks.py:130
+msgid ""
+"Run tasks in this many threads inside the worker. The task code must be "
+"thread-safe. The worker is still one consumer reading the streams (default: "
+"1)"
+msgstr ""
+"在工作进程内用这么多个线程运行任务。任务代码必须是线程安全的。工作进程仍是读"
+"取流的单个消费者（默认：1）"
+
 #: management/commands/run_redis_tasks.py:116
 msgid ""
 "Maximum seconds to wait for the running task after receiving SIGTERM/SIGINT "

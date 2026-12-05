@@ -183,6 +183,16 @@ msgstr ""
 "このコマンドのコピー。--continuous 指定時は終了したワーカーを再起動し、未指定"
 "時は全ワーカーが終了するとコマンドも終了する (デフォルト: 1)"
 
+#: management/commands/run_redis_tasks.py:130
+msgid ""
+"Run tasks in this many threads inside the worker. The task code must be "
+"thread-safe. The worker is still one consumer reading the streams (default: "
+"1)"
+msgstr ""
+"ワーカー内でこの数のスレッドでタスクを実行する。タスクのコードはスレッドセー"
+"フである必要がある。ワーカーは引き続きストリームを読む 1 つのコンシューマー"
+"のまま (デフォルト: 1)"
+
 #: management/commands/run_redis_tasks.py:116
 msgid ""
 "Maximum seconds to wait for the running task after receiving SIGTERM/SIGINT "

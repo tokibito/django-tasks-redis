@@ -4,6 +4,7 @@ Tests for management commands.
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -611,3 +612,221 @@ class TestRunRedisTasksWorkers:
         assert "; restarting." in output
         assert "Received SIGTERM: stopping" in output
         assert "Shutdown complete: every worker exited." in output
+
+
+@pytest.mark.django_db
+class TestRunRedisTasksThreads:
+    """
+    The --threads option: tasks run in executor threads inside one worker.
+
+    The pool on its own is tested in tests/test_threads.py, and the broker's
+    exclude= in tests/test_brokers.py.
+    """
+
+    def run_worker(self, **options):
+        out = StringIO()
+        call_command("run_redis_tasks", stdout=out, stderr=out, **options)
+        return out.getvalue()
+
+    def test_threads_must_be_positive(self):
+        from django.core.management.base import CommandError
+
+        with pytest.raises(CommandError, match="--threads must be at least 1"):
+            call_command("run_redis_tasks", threads=0, stdout=StringIO())
+
+    def test_one_thread_is_the_worker_itself(self, clean_redis):
+        from tests.tasks import simple_task
+
+        result = simple_task.enqueue(1, 2)
+
+        output = self.run_worker(threads=1)
+
+        assert "Threads:" not in output
+        task_data = executor.get_task_by_id(result.id)
+        (worker_id,) = json.loads(task_data["worker_ids_json"])
+        assert not re.search(r"-t\d+$", worker_id)
+
+    def test_tasks_run_at_the_same_time(self, clean_redis):
+        """Three tasks that each wait for the other two can only pass together."""
+        import threading
+
+        from tests.tasks import barrier_task
+
+        test_tasks.barrier = threading.Barrier(3, timeout=10)
+        try:
+            results = [barrier_task.enqueue() for _ in range(3)]
+            output = self.run_worker(threads=3)
+        finally:
+            test_tasks.barrier = None
+
+        assert "  Threads: 3" in output
+        assert "Processed 3 task(s)" in output
+        for result in results:
+            assert executor.get_task_by_id(result.id)["status"] == (
+                TaskResultStatus.SUCCESSFUL
+            )
+
+    def test_each_thread_records_its_own_worker_id(self, clean_redis):
+        import threading
+
+        from tests.tasks import barrier_task
+
+        test_tasks.barrier = threading.Barrier(2, timeout=10)
+        try:
+            results = [barrier_task.enqueue() for _ in range(2)]
+            self.run_worker(threads=2)
+        finally:
+            test_tasks.barrier = None
+
+        worker_ids = [
+            json.loads(executor.get_task_by_id(r.id)["worker_ids_json"])[0]
+            for r in results
+        ]
+        suffixes = sorted(worker_id.rsplit("-", 1)[1] for worker_id in worker_ids)
+        assert suffixes == ["t1", "t2"]
+        # One process, one consumer: the prefix is the same worker id.
+        assert len({worker_id.rsplit("-", 1)[0] for worker_id in worker_ids}) == 1
+
+    def test_max_tasks_counts_the_tasks_handed_out(self, clean_redis):
+        from tests.tasks import simple_task
+
+        results = [simple_task.enqueue(i, i) for i in range(5)]
+
+        output = self.run_worker(threads=2, max_tasks=3)
+
+        statuses = [executor.get_task_by_id(r.id)["status"] for r in results]
+        assert statuses.count(TaskResultStatus.SUCCESSFUL) == 3
+        assert statuses.count(TaskResultStatus.READY) == 2
+        assert "Reached max tasks limit (3), stopping" in output
+        assert "Processed 3 task(s)" in output
+
+    def test_failures_are_counted_across_threads(self, clean_redis):
+        from tests.tasks import failing_task, simple_task
+
+        failing_task.enqueue()
+        failing_task.enqueue()
+        simple_task.enqueue(1, 2)
+
+        output = self.run_worker(threads=3)
+
+        assert "Processed 3 task(s)" in output
+        assert "Tasks failed: 2" in output
+
+    def test_failed_exit_code_is_honoured(self, clean_redis):
+        from tests.tasks import failing_task
+
+        failing_task.enqueue()
+
+        with pytest.raises(SystemExit) as exc_info:
+            self.run_worker(threads=2, failed_exit_code=3)
+
+        assert exc_info.value.code == 3
+
+    def test_output_ends_after_the_last_task(self, clean_redis):
+        from tests.tasks import slow_task
+
+        slow_task.enqueue(0.3)
+
+        output = self.run_worker(threads=2)
+
+        assert output.index("Processed task") < output.index(
+            "No tasks available, exiting"
+        )
+
+    def test_a_running_message_is_not_served_again(self, redis_backend, clean_redis):
+        """
+        The message a thread holds is pending for the same consumer.
+
+        The worker keeps polling while the task runs; the task sees its own
+        message still pending and delivered once, neither acknowledged as
+        RUNNING nor touched by a history read.
+        """
+        from tests.tasks import report_own_message_task
+
+        result = report_own_message_task.enqueue()
+
+        output = self.run_worker(threads=2)
+
+        assert output.count("Processed task") == 1
+        task_data = executor.get_task_by_id(result.id)
+        assert task_data["status"] == TaskResultStatus.SUCCESSFUL
+        assert json.loads(task_data["return_value_json"]) == [1]
+        assert (
+            redis_backend.get_client().xpending(
+                get_stream_key(redis_backend), redis_backend.consumer_group
+            )["pending"]
+            == 0
+        )
+
+    def test_the_sweep_leaves_the_running_tasks_alone(
+        self, redis_backend, clean_redis, monkeypatch
+    ):
+        """A task running past the claim timeout is not handed back mid-run."""
+        from tests.tasks import slow_task
+
+        result = slow_task.enqueue(1)
+        monkeypatch.setattr(redis_backend, "claim_timeout", 0.1)
+
+        output = self.run_worker(threads=2, claim_interval=0.2)
+
+        assert "Claimed" not in output
+        task_data = executor.get_task_by_id(result.id)
+        assert task_data["status"] == TaskResultStatus.SUCCESSFUL
+        assert len(json.loads(task_data["worker_ids_json"])) == 1
+
+    @posix_signals
+    def test_running_tasks_finish_before_shutdown(self, clean_redis):
+        from tests.tasks import shutdown_signal_task, simple_task, slow_task
+
+        slow_result = slow_task.enqueue(1)
+        shutdown_signal_task.enqueue()
+        queued = [simple_task.enqueue(i, i) for i in range(3)]
+
+        output = self.run_worker(threads=2, continuous=True)
+
+        assert "Received SIGTERM" in output
+        assert executor.get_task_by_id(slow_result.id)["status"] == (
+            TaskResultStatus.SUCCESSFUL
+        )
+        for result in queued:
+            assert executor.get_task_by_id(result.id)["status"] == (
+                TaskResultStatus.READY
+            )
+
+    def test_system_exit_in_a_task_ends_the_worker_as_inline(
+        self, redis_backend, clean_redis
+    ):
+        """
+        The task stays RUNNING with its message pending, for the sweep.
+
+        Inline, SystemExit from task code ends the worker the same way.
+        """
+        from tests.tasks import exit_task, slow_task
+
+        slow_result = slow_task.enqueue(0.5)
+        exit_result = exit_task.enqueue()
+
+        with pytest.raises(SystemExit) as exc_info:
+            self.run_worker(threads=2)
+
+        assert exc_info.value.code == 3
+        # The other thread's task finished first.
+        assert executor.get_task_by_id(slow_result.id)["status"] == (
+            TaskResultStatus.SUCCESSFUL
+        )
+        assert executor.get_task_by_id(exit_result.id)["status"] == (
+            TaskResultStatus.RUNNING
+        )
+        broker = redis_backend.broker
+        assert broker.claim_stale_messages("next-worker", claim_timeout=0) == 1
+        assert executor.get_task_by_id(exit_result.id)["status"] == (
+            TaskResultStatus.READY
+        )
+
+
+def get_stream_key(backend):
+    from django_tasks_redis.utils import get_priority_stream_key
+
+    return get_priority_stream_key(
+        backend.key_prefix, backend.alias, "default", "normal"
+    )

@@ -43,8 +43,9 @@ PENDING_PAGE_SIZE = 100
 #: sit in the read until the whole wait is over.
 WAIT_CHUNK_SECONDS = 1.0
 
-#: A worker runs one task at a time, so claiming a whole backlog would park it
-#: behind one consumer instead of spreading recovery over the live workers.
+#: A worker runs one task at a time, or M with --threads, so claiming a whole
+#: backlog would park it behind one consumer instead of spreading recovery
+#: over the live workers. A hundred is well past any sensible M.
 MAX_CLAIMS_PER_SWEEP = 100
 
 # Every worker scans the delayed set on every fetch, and a task promoted twice
@@ -222,7 +223,14 @@ class RedisStreamsBroker(PullBroker):
 
     # -- receive -----------------------------------------------------------
 
-    def receive(self, queue_name=None, max_messages=1, wait_seconds=0, worker_id=None):
+    def receive(
+        self,
+        queue_name=None,
+        max_messages=1,
+        wait_seconds=0,
+        worker_id=None,
+        exclude=None,
+    ):
         """
         Read messages for a consumer and return the ones that have to run.
 
@@ -247,6 +255,12 @@ class RedisStreamsBroker(PullBroker):
                 asked to stop.
             worker_id: The consumer to read as. It has to be the id the
                 worker keeps using, or what it holds is never served again.
+            exclude: Handles of messages this consumer holds and is running
+                right now, which must not be served again: ``run_redis_tasks
+                --threads`` passes the ones its executor threads have. They
+                are left exactly as they are, their idle time included, so
+                ``REDIS_CLAIM_TIMEOUT`` means for them what it means for a
+                worker running one task at a time.
 
         Returns:
             list of BrokerMessage, in priority order.
@@ -265,7 +279,12 @@ class RedisStreamsBroker(PullBroker):
         # Messages this consumer already owns, every stream in one round trip:
         # reading history delivers nothing new, so asking them all at once is
         # free.
-        delivered = self._read(stream_keys, worker_id, "0", max_messages)
+        if exclude:
+            delivered = self._read_own_pending(
+                stream_keys, worker_id, exclude, max_messages
+            )
+        else:
+            delivered = self._read(stream_keys, worker_id, "0", max_messages)
         self._take(delivered, stream_keys, messages, max_messages)
         if len(messages) >= max_messages:
             return messages
@@ -318,6 +337,79 @@ class RedisStreamsBroker(PullBroker):
             )
 
         return {name: entries for name, entries in result or [] if entries}
+
+    def _read_own_pending(self, stream_keys, worker_id, exclude, count):
+        """
+        The history read of :meth:`_read`, skipping the messages in `exclude`.
+
+        A history read cannot leave entries out, and it is not free for the
+        ones it returns: it resets their idle time and adds to their delivery
+        count. For a message an executor thread is running, the reset would
+        keep it from ever looking stale while the process lives, a hung task
+        included. So the pending entries are listed with XPENDING, which
+        changes nothing, and only the ones not in `exclude` are taken, with
+        an XCLAIM of zero idle time to this same consumer. That resets their
+        idle time as a history read would, which matters: a message that sat
+        in this consumer's list since a sweep claimed it must not look stale
+        to the other workers once it starts running here.
+
+        The XCLAIM is JUSTID, with the fields read by XRANGE, because XCLAIM
+        treats an entry deleted from the stream differently across server
+        versions; XRANGE returns nothing for it everywhere, and _resolve()
+        acknowledges it. JUSTID leaves the delivery count alone, which only
+        makes claim_stale_messages() look at the hash later, never sooner.
+        """
+        exclude = set(exclude)
+        client = self.client
+        pipeline = client.pipeline(transaction=False)
+        for stream_key in stream_keys:
+            pipeline.xpending_range(
+                stream_key,
+                self.consumer_group,
+                "-",
+                "+",
+                # Enough to see past every excluded entry on this stream.
+                count=count + len(exclude),
+                consumername=worker_id,
+            )
+
+        delivered = {}
+        replies = pipeline.execute(raise_on_error=False)
+        for stream_key, reply in zip(stream_keys, replies, strict=True):
+            if isinstance(reply, redis.ResponseError):
+                if not is_missing_group(reply):
+                    raise reply
+                # Nothing was ever read from this stream, so nothing is
+                # pending on it.
+                continue
+            message_ids = [
+                entry["message_id"]
+                for entry in reply
+                if (stream_key, entry["message_id"]) not in exclude
+            ][:count]
+            if not message_ids:
+                continue
+            claimed = client.xclaim(
+                stream_key,
+                self.consumer_group,
+                worker_id,
+                0,
+                message_ids,
+                justid=True,
+            )
+            if not claimed:
+                continue
+            pipeline = client.pipeline(transaction=False)
+            for message_id in claimed:
+                pipeline.xrange(stream_key, message_id, message_id, count=1)
+            delivered[stream_key] = [
+                # No entry: deleted from the stream, only the pending record
+                # is left.
+                (message_id, entries[0][1] if entries else {})
+                for message_id, entries in zip(claimed, pipeline.execute(), strict=True)
+            ]
+
+        return delivered
 
     def _take(self, delivered, stream_keys, messages, max_messages):
         """
@@ -407,7 +499,9 @@ class RedisStreamsBroker(PullBroker):
 
     # -- recovery ----------------------------------------------------------
 
-    def claim_stale_messages(self, worker_id, claim_timeout=None, max_deliveries=None):
+    def claim_stale_messages(
+        self, worker_id, claim_timeout=None, max_deliveries=None, exclude=None
+    ):
         """
         Take over messages other consumers have held for too long.
 
@@ -437,6 +531,11 @@ class RedisStreamsBroker(PullBroker):
             max_deliveries: Give up on a task that was started this many times
                 without finishing, and mark it FAILED. If None, uses the
                 backend setting; 0 disables the cap.
+            exclude: Handles of messages `worker_id` is running right now,
+                as for :meth:`receive`. A worker running one task at a time
+                never sweeps while it runs one; a worker with ``--threads``
+                does, and without this it would hand its own long task back
+                as READY in the middle of the run.
 
         Returns:
             Number of messages claimed.
@@ -448,6 +547,7 @@ class RedisStreamsBroker(PullBroker):
 
         claim_timeout_ms = int(claim_timeout * 1000)
         claimed_count = 0
+        exclude = frozenset(exclude or ())
 
         for stream_key in self.stream_keys():
             claimed_count += self._claim_stale_in_stream(
@@ -456,6 +556,7 @@ class RedisStreamsBroker(PullBroker):
                 claim_timeout_ms,
                 max_deliveries,
                 limit=MAX_CLAIMS_PER_SWEEP - claimed_count,
+                exclude=exclude,
             )
             if claimed_count >= MAX_CLAIMS_PER_SWEEP:
                 logger.info(
@@ -540,7 +641,13 @@ class RedisStreamsBroker(PullBroker):
             return []
 
     def _claim_stale_in_stream(
-        self, stream_key, worker_id, claim_timeout_ms, max_deliveries, limit
+        self,
+        stream_key,
+        worker_id,
+        claim_timeout_ms,
+        max_deliveries,
+        limit,
+        exclude=frozenset(),
     ):
         client = self.client
 
@@ -569,6 +676,8 @@ class RedisStreamsBroker(PullBroker):
                 # entry: {'message_id': ..., 'consumer': ...,
                 #         'time_since_delivered': ..., 'times_delivered': ...}
                 if entry["time_since_delivered"] < claim_timeout_ms:
+                    continue
+                if (stream_key, entry["message_id"]) in exclude:
                     continue
 
                 # min-idle-time is what makes concurrent sweeps safe: the first

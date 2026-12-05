@@ -184,6 +184,16 @@ msgstr ""
 "se reemplaza; sin él, el comando termina cuando todos los workers lo hayan "
 "hecho (predeterminado: 1)"
 
+#: management/commands/run_redis_tasks.py:130
+msgid ""
+"Run tasks in this many threads inside the worker. The task code must be "
+"thread-safe. The worker is still one consumer reading the streams (default: "
+"1)"
+msgstr ""
+"Ejecuta las tareas en esta cantidad de hilos dentro del worker. El código de "
+"las tareas debe ser seguro para hilos. El worker sigue siendo un único "
+"consumidor que lee los streams (predeterminado: 1)"
+
 #: management/commands/run_redis_tasks.py:116
 msgid ""
 "Maximum seconds to wait for the running task after receiving SIGTERM/SIGINT "

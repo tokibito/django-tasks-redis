@@ -4,6 +4,28 @@
 
 ### Added
 
+- **`--threads M` on `run_redis_tasks`.** The worker runs M tasks at once
+  in executor threads while staying one process with one consumer in the
+  group: the main thread still reads the streams, sweeps for stale messages
+  and handles the signals, and a read asks for no more messages than there
+  are idle threads. The messages the threads are running are pending for
+  that same consumer, so the reads leave them out without touching their
+  idle time, and the worker's own stale-message sweep passes over them (the
+  new `exclude=` argument of `RedisStreamsBroker.receive()` and
+  `claim_stale_messages()`): `REDIS_CLAIM_TIMEOUT` means for them what it
+  means for a worker running one task at a time. Each thread records its own id
+  (`<worker id>-t1` to `-tM`) on the tasks it runs and calls
+  `close_old_connections()` after every task. `--max-tasks` counts the
+  tasks handed out, failures are counted across the threads, on `SIGTERM`
+  the tasks in the threads finish before the worker exits, and a
+  `SystemExit` from task code ends the worker once the other threads are
+  done, as it does inline. The task code must be thread-safe, and the option
+  only helps I/O-bound tasks; the README's *--threads M* and *Trade-offs*
+  sections say what it saves and what it costs. The executor pool,
+  `django_tasks_redis.threads`, is the one django-database-task ships as
+  `django_database_task.threads`. The default is 1, with the loop
+  unchanged, so existing projects need no changes.
+  ([#44](https://github.com/tokibito/django-tasks-redis/issues/44))
 - **`--workers N` on `run_redis_tasks`.** The command keeps N worker
   processes running from one invocation. Each worker is the command run
   again without `--workers`, so every other option reaches it unchanged and
