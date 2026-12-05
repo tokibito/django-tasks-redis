@@ -200,7 +200,8 @@ long as the package exists, and the surface has been kept small on purpose.
 - Say what the change is for. A description that explains the problem is worth
   more than one that restates the diff.
 - Keep the tests and the linters green. CI runs the suite against Python 3.12
-  to 3.14 and Django 6.0 and 6.1 on Redis, and once more on Valkey.
+  to 3.14 and Django 6.0 and 6.1, and Python 3.15 and Django 6.1, on Redis,
+  and once more on Valkey.
 - Add tests for a behaviour change. A bug fix wants the test that fails
   without it.
 
