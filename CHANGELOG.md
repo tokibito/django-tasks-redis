@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Python 3.15.** CI runs the suite on Python 3.15 with Django 6.1, the
+  first Django release that supports it, and the package declares the
+  Python 3.15 classifier.
+
 ## 0.5.0
 
 ### Added
